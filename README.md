@@ -4,6 +4,10 @@
 
 For more details, see https://www.jitouch.com/.
 
+## Universal Control fork
+
+See [the two-Mac setup and tests](PEER.md) for optional paired builds. The upstream installer below does not include gesture sharing.
+
 ## Installation
 
 Download `Install-Jitouch.pkg` from the [releases](https://github.com/aaronkollasch/jitouch/releases/latest) page.

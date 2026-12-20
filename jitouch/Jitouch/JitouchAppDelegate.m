@@ -17,6 +17,10 @@
 CursorWindow *cursorWindow;
 CGKeyCode keyMap[128]; // for dvorak support
 
+static BOOL peerBuild(void) {
+    return [NSBundle.mainBundle objectForInfoDictionaryKey:@"JTPeerRole"] != nil;
+}
+
 @implementation JitouchAppDelegate
 
 @synthesize window;
@@ -96,16 +100,16 @@ CGKeyCode keyMap[128]; // for dvorak support
 
 
 - (void)quit:(id)sender {
-    [self unloadJitouchLaunchAgent];
+    if (!peerBuild()) [self unloadJitouchLaunchAgent];
 
     // Quit
     [NSApp terminate: sender];
 }
 
 - (void)refreshMenu {
-    if (theItem == nil && [[settings objectForKey:@"ShowIcon"] intValue] == 1){
+    if (theItem == nil && (peerBuild() || [[settings objectForKey:@"ShowIcon"] intValue] == 1)){
         [self showIcon];
-    } else if (theItem != nil && [[settings objectForKey:@"ShowIcon"] intValue] == 0){
+    } else if (!peerBuild() && theItem != nil && [[settings objectForKey:@"ShowIcon"] intValue] == 0){
         [self hideIcon];
     }
     if (theItem) {
@@ -121,7 +125,7 @@ CGKeyCode keyMap[128]; // for dvorak support
 - (void)switchChange:(id)sender {
     enAll = !enAll;
     [self refreshMenu];
-    [self saveSettings];
+    if (!peerBuild()) [self saveSettings];
 
     if (!enAll)
         turnOffGestures();
@@ -177,6 +181,14 @@ void languageChanged(CFNotificationCenterRef center, void *observer, CFStringRef
 */
 
 - (void)applicationDidFinishLaunching:(NSNotification *)aNotification {
+    if (peerBuild() && [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.jitouch.Jitouch"].count) {
+        NSAlert *alert = [[[NSAlert alloc] init] autorelease];
+        alert.messageText = @"Jitouch is already running";
+        alert.informativeText = @"Quit the original Jitouch before trying this build. No changes were made.";
+        [alert runModal];
+        [NSApp terminate:nil];
+        return;
+    }
     [Settings loadSettings];
 
     [self refreshMenu];

@@ -3,3 +3,6 @@ xcuserdata
 /prefpane/Jitouch.app
 /build
 .DS_Store
+
+# Per-pair credentials for the optional Universal Control builds
+*.pair

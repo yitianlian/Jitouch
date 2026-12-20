@@ -7,6 +7,7 @@
 //
 
 #import "Gesture.h"
+#import "JTPeer.h"
 #import <math.h>
 #import <unistd.h>
 #import <CoreFoundation/CoreFoundation.h>
@@ -635,14 +636,15 @@ static NSString* commandForGesture(NSString *gesture, int device) {
 static void dispatchCommand(NSString *gesture, int device) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
         NSDate *start = [NSDate date];
-        doCommand(gesture, device);
+        if (device == TRACKPAD && JTIsSender() && JTCurrentFocus() != JTFocusLocal) return;
+        doCommand(gesture, device, 0);
         NSTimeInterval timeInterval = -[start timeIntervalSinceNow];
         if (device >= 0 && device < sizeof(deviceTypeName) / sizeof(deviceTypeName[0]) && logLevel >= LOG_LEVEL_INFO) NSLog(@"Gesture \"%@\" for %@ took %f s", gesture, deviceTypeName[device], timeInterval);
     });
 }
 
 
-static void doCommand(NSString *gesture, int device) {
+static void doCommand(NSString *gesture, int device, int64_t peerTimestamp) {
     CFTypeRef axui;
     if (device == CHARRECOGNITION) {
         axui = getForemostApp();
@@ -672,6 +674,11 @@ static void doCommand(NSString *gesture, int device) {
         if (!commandDict || ![[commandDict objectForKey:@"Enable"] boolValue])
             commandDict = [[recognitionMap objectForKey:@"All Applications"] objectForKey:gesture];
     }
+
+    // Resolve the gesture on the target, using its own application and bindings.
+    // A remote packet can never invoke an arbitrary shortcut, URL or script.
+    if (peerTimestamp && (!enAll || !enTPAll || !JTCanReceiveTap(gesture, commandDict, peerTimestamp)))
+        commandDict = nil;
 
     if (commandDict && [[commandDict objectForKey:@"Enable"] boolValue]) {
         CGFloat x, y;
@@ -1201,6 +1208,13 @@ static int gestureTrackpadMoveResize(const Finger *data, int nFingers, double ti
     static CGFloat baseX, baseY, appX, appY;
     static char firstTime;
 
+    if (nFingers < 0) {
+        step = step2 = type = firstTime = moveResizeFlag = shouldExitMoveResize = 0;
+        CFSafeRelease(cWindow);
+        cWindow = nil;
+        dispatch_async(dispatch_get_main_queue(), ^{ [cursorWindow orderOut:nil]; });
+        return 0;
+    }
     if (type) {
         if (step2 == 0) {
             if (firstTime) {
@@ -1520,11 +1534,20 @@ static void gestureTrackpadOneFixTwoSlide(const Finger *data, int nFingers, doub
     }
 }
 
-static void gestureTrackpadThreeFingerTap(const Finger *data, int nFingers, double timestamp) {
+static void dispatchTap(NSString *gesture, BOOL remote) {
+    if (remote) JTSendTap(gesture);
+    else dispatchCommand(gesture, TRACKPAD);
+}
+
+static void gestureTrackpadThreeFingerTap(const Finger *data, int nFingers, double timestamp, BOOL remote, BOOL reset) {
     static double sttime = -1;
     static int step = 0;
     static double fing[3][2];
-    static int idf[3];
+    if (reset) {
+        step = 0;
+        sttime = -1;
+        return;
+    }
     if (nFingers > 3)
         step = 2;
     else if (step == 0 && nFingers == 3) {
@@ -1536,23 +1559,12 @@ static void gestureTrackpadThreeFingerTap(const Finger *data, int nFingers, doub
                 fing[i][0] = data[i].px;
                 fing[i][1] = data[i].py;
             }
-            idf[0] = 0;
-            idf[2] = 2;
-            for (int i = 0; i < 3; i++) {
-                if (data[i].px + data[i].py < data[idf[0]].px + data[idf[0]].py)
-                    idf[0] = i;
-                if (data[i].px + data[i].py > data[idf[2]].px + data[idf[2]].py)
-                    idf[2] = i;
-            }
-            idf[1] = 3 - idf[0] - idf[2];
-            for (int i = 0; i < 3; i++)
-                idf[i] = data[idf[i]].identifier;
         }
     } else if (step == 1) {
         if (nFingers <= 1) {
             if (sttime != -1 && timestamp-sttime <= clickSpeed) {
                 if (!trackpadClicked)
-                    dispatchCommand(@"Three-Finger Tap", TRACKPAD);
+                    dispatchTap(@"Three-Finger Tap", remote);
             }
             step = 0;
             sttime = -1;
@@ -1570,7 +1582,7 @@ static void gestureTrackpadThreeFingerTap(const Finger *data, int nFingers, doub
 }
 
 
-static void gestureTrackpadOneFixOneTap(const Finger *data, int nFingers, double timestamp) {
+static void gestureTrackpadOneFixOneTap(const Finger *data, int nFingers, double timestamp, BOOL remote, BOOL reset) {
     static double sttime = -1;
     static float fing[2][2];
     static int step = 0;
@@ -1578,6 +1590,11 @@ static void gestureTrackpadOneFixOneTap(const Finger *data, int nFingers, double
     static int fixId;
     static float avgx, avgy;
 
+    if (reset) {
+        step = 0;
+        sttime = restTime = -1;
+        return;
+    }
     if (nFingers == 0) {
         restTime = -1;
     }
@@ -1618,9 +1635,9 @@ static void gestureTrackpadOneFixOneTap(const Finger *data, int nFingers, double
             } else {
                 if (data[0].identifier == fixId) {
                     if (enHanded ^ (avgy - data[0].py < data[0].px - avgx))
-                        dispatchCommand(@"One-Fix Left-Tap", TRACKPAD);
+                        dispatchTap(@"One-Fix Left-Tap", remote);
                     else
-                        dispatchCommand(@"One-Fix Right-Tap", TRACKPAD);
+                        dispatchTap(@"One-Fix Right-Tap", remote);
                 }
             }
             step = 0;
@@ -1948,33 +1965,34 @@ static void gestureTrackpadAutoScroll(const Finger *data, int nFingers, double t
     static double sttime;
     static int step = 0;
     static float midY;
-    float x[2] = {data[0].px, data[1].px};
     static int startAlready = 0;
     static int shouldCheck = 1, chk[2];
+    if (nFingers != 2) {
+        if (nFingers == 1 || nFingers < 0) shouldCheck = 1;
+        step = autoScrollFlag = 0;
+        return;
+    }
+    float x[2] = {data[0].px, data[1].px};
     if (enHanded) {
         x[0] = 1 - x[0];
         x[1] = 1 - x[1];
     }
 
     if (step == 0) {
-        if (nFingers == 2) {
-            if (((x[0] < x[1]) ? x[0] : x[1]) < 0.08 || ((x[0] > x[1]) ? x[0] : x[1]) > 0.92) {
-                if (shouldCheck) {
-                    chk[0] = [commandForGesture(@"Left-Side Scroll", TRACKPAD) isEqualToString:@"Auto Scroll"];
-                    chk[1] = [commandForGesture(@"Right-Side Scroll", TRACKPAD) isEqualToString:@"Auto Scroll"];
-                    shouldCheck = 0;
-                }
-                if (
-                   (chk[0] && ((x[0] < x[1]) ? x[0] : x[1]) < 0.08) ||
-                   (chk[1] && ((x[0] > x[1]) ? x[0] : x[1]) > 0.92)
-                   ) {
-                    step = 1;
-                    startAlready = 0;
-                    midY = (data[0].py + data[1].py) / 2;
-                }
+        if (((x[0] < x[1]) ? x[0] : x[1]) < 0.08 || ((x[0] > x[1]) ? x[0] : x[1]) > 0.92) {
+            if (shouldCheck) {
+                chk[0] = [commandForGesture(@"Left-Side Scroll", TRACKPAD) isEqualToString:@"Auto Scroll"];
+                chk[1] = [commandForGesture(@"Right-Side Scroll", TRACKPAD) isEqualToString:@"Auto Scroll"];
+                shouldCheck = 0;
             }
-        } else if (nFingers == 1) {
-            shouldCheck = 1;
+            if (
+               (chk[0] && ((x[0] < x[1]) ? x[0] : x[1]) < 0.08) ||
+               (chk[1] && ((x[0] > x[1]) ? x[0] : x[1]) > 0.92)
+               ) {
+                step = 1;
+                startAlready = 0;
+                midY = (data[0].py + data[1].py) / 2;
+            }
         }
     } else if (step == 1) {
         if (timestamp > sttime) {
@@ -1994,17 +2012,50 @@ static void gestureTrackpadAutoScroll(const Finger *data, int nFingers, double t
             }
             sttime = timestamp + 0.01;
         }
-        if (nFingers != 2) {
-            step = 0;
-            autoScrollFlag = 0;
-        }
     }
 }
 
 
 static int trackpadCallback(MTDeviceRef device, Finger *data, int nFingers, double timestamp, int frame) {
     if (DEBUG && logLevel >= LOG_LEVEL_TRACE) NSLog(@"TrackpadCallback %p", device);
-    trackpadNFingers = nFingers;
+    // Keep a touch sequence on one Mac. Crossing an edge with fingers down
+    // cancels the tap until lift, even if focus comes back before the tap ends.
+    static BOOL wasAway, hadContacts, waitForLift;
+    static int thumbId = -1;
+    JTFocus focus = JTIsSender() ? JTCurrentFocus() : JTFocusLocal;
+    BOOL away = focus != JTFocusLocal;
+    if (wasAway != away && hadContacts) waitForLift = YES;
+    if (wasAway != away) {
+        thumbId = -1;
+        gestureTrackpadMoveResize(NULL, -1, timestamp);
+        gestureTrackpadAutoScroll(NULL, -1, timestamp);
+        trackpadRecognizerOne(NULL, -1, timestamp);
+        trackpadRecognizerTwo(NULL, -1, timestamp);
+        if (isTrackpadRecognizing) {
+            isTrackpadRecognizing = 0;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [gestureWindow clear];
+                [gestureWindow orderOut:nil];
+            });
+        }
+    }
+    wasAway = away;
+    hadContacts = NO;
+    for (int i = 0; JTIsSender() && i < nFingers; i++) {
+        if (data[i].state == MTTouchStateMakeTouch || data[i].state == MTTouchStateTouching) {
+            hadContacts = YES;
+            break;
+        }
+    }
+    if (waitForLift || focus == JTFocusUnknown || focus == JTFocusKeyboardAway) {
+        waitForLift = hadContacts;
+        gestureTrackpadOneFixOneTap(NULL, 0, timestamp, NO, YES);
+        gestureTrackpadThreeFingerTap(NULL, 0, timestamp, NO, YES);
+        trackpadNFingers = 0;
+        trackpadHasTwoFingers = FALSE;
+        return 0;
+    }
+    trackpadNFingers = away ? 0 : nFingers;
     if (nFingers == 2) {
         twoFingersDistance = lenSqrF(data, 0, 1);
     } else if (nFingers > 2) {
@@ -2014,14 +2065,13 @@ static int trackpadCallback(MTDeviceRef device, Finger *data, int nFingers, doub
     } else {
         twoFingersDistance = 100;
     }
-    if (twoFingersDistance < 0.3f && fabs([lastThreeFingerDate timeIntervalSinceNow]) > 0.05) {
+    if (!away && twoFingersDistance < 0.3f && fabs([lastThreeFingerDate timeIntervalSinceNow]) > 0.05) {
         trackpadHasTwoFingers = TRUE;
         lastTwoFingerDate = [NSDate date];
     } else {
         trackpadHasTwoFingers = FALSE;
     }
 
-    static int thumbId = -1;
     Finger *dataUnnormalized = (Finger *)malloc(sizeof(Finger) * nFingers);
     for (int i = 0; i < nFingers; i++) {
         dataUnnormalized[i] = data[i];
@@ -2034,7 +2084,7 @@ static int trackpadCallback(MTDeviceRef device, Finger *data, int nFingers, doub
     }
 
     if (enAll && enTPAll) {
-        if (enCharRegTP) {
+        if (!away && enCharRegTP) {
             // IMPORTANT : DO NOT CHANGE ORDER
             if (enTwoDrawing)
                 trackpadRecognizerTwo(dataUnnormalized, nFingers, timestamp);
@@ -2124,13 +2174,17 @@ static int trackpadCallback(MTDeviceRef device, Finger *data, int nFingers, doub
             for (int i = 0; i < nFingers; i++)
                 data[i].px = 1 - data[i].px;
 
-        if (!gestureTrackpadMoveResize(data, nFingers, timestamp)) {
+        if (away) {
+            // No local window activation, click synthesis, or character actions.
+            gestureTrackpadOneFixOneTap(data, nFingers, timestamp, YES, NO);
+            gestureTrackpadThreeFingerTap(data, nFingers, timestamp, YES, NO);
+        } else if (!gestureTrackpadMoveResize(data, nFingers, timestamp)) {
             if (!isTrackpadRecognizing) {
                 gestureTrackpadAutoScroll(data, nFingers, timestamp);
 
-                gestureTrackpadOneFixOneTap(data, nFingers, timestamp);
+                gestureTrackpadOneFixOneTap(data, nFingers, timestamp, NO, NO);
 
-                gestureTrackpadThreeFingerTap(data, nFingers, timestamp);
+                gestureTrackpadThreeFingerTap(data, nFingers, timestamp, NO, NO);
 
                 gestureTrackpadOneFixTwoSlide(data, nFingers, timestamp);
                 gestureTrackpadChangeSpace(data, nFingers);
@@ -2930,6 +2984,11 @@ static void multitouchDeviceRemoved(void* refCon, io_iterator_t iterator) {
 #pragma mark - CGEventCallback
 
 static CGEventRef CGEventCallback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *refcon) {
+    if (JTIsSender() && JTCurrentFocus() != JTFocusLocal &&
+        type != kCGEventTapDisabledByTimeout && type != kCGEventTapDisabledByUserInput && !simulating) {
+        if (type == kCGEventLeftMouseDown || type == kCGEventRightMouseDown) trackpadClicked = 1;
+        return event;
+    }
     if (type == kCGEventLeftMouseDown) {
         double timeInterval = fabs([lastTwoFingerDate timeIntervalSinceNow]);
         bool suppress = trackpadHasTwoFingers || timeInterval < 0.05;
@@ -3205,6 +3264,25 @@ CFMutableArrayRef deviceList;
     if (self = [super init]) {
         me = self;
 
+        static dispatch_queue_t tapQueue;
+        NSBundle *bundle = NSBundle.mainBundle;
+        NSString *role = [bundle objectForInfoDictionaryKey:@"JTPeerRole"];
+        NSString *pairFile = [bundle.bundlePath.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"Jitouch.pair"];
+        if (!JTStartPeer(role, pairFile, ^(NSString *tap, int64_t timestamp) {
+            if (!tapQueue) tapQueue = dispatch_queue_create("Jitouch.peer-taps", DISPATCH_QUEUE_SERIAL);
+            dispatch_async(tapQueue, ^{
+                @autoreleasepool {
+                    if (enAll && enTPAll) doCommand(tap, TRACKPAD, timestamp);
+                }
+            });
+        })) {
+            NSAlert *alert = [[[NSAlert alloc] init] autorelease];
+            alert.messageText = @"Jitouch could not start gesture sharing";
+            alert.informativeText = @"Keep the private Jitouch.pair file beside this app with owner-only permissions.";
+            [alert runModal];
+            [NSApp terminate:nil];
+            return nil;
+        }
         systemWideElement = AXUIElementCreateSystemWide();
 
         lastTwoFingerDate = [NSDate date];
@@ -4025,6 +4103,11 @@ static void trackpadRecognizerOne(const Finger *data, int nFingers, double times
     static double hintTime;
     static CGFloat mx, my;
 
+    if (nFingers < 0) {
+        step = 0;
+        sttime = -1;
+        return;
+    }
     if (step == 0 && nFingers == 1) {
         step = 1;
         fixId = data[0].identifier;
@@ -4157,6 +4240,11 @@ static void trackpadRecognizerTwo(const Finger *data, int nFingers, double times
     static int distCounter = 0;
     float x, y;
 
+    if (nFingers < 0) {
+        step = 0;
+        sttime = -1;
+        return;
+    }
     if (step == 0 && nFingers < 2) {
         step = 1;
     } else if (step == 1 && nFingers == 2) {
