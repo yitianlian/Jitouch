@@ -1,21 +1,36 @@
-// Universal Control supplies focus. Only the three recognized tap IDs travel
+// Universal Control supplies focus. Only allowlisted gesture IDs travel
 // between the paired Macs, on an authenticated Network.framework connection.
 #import "JTPeer.h"
 #import <Network/Network.h>
 #import <Security/Security.h>
 #import <notify.h>
 #import <unistd.h>
+#import <stdatomic.h>
 
 static const char *service = "_jitouch-tap._tcp";
 static int focusToken = -1;
 static BOOL sender;
 static nw_connection_t outgoing;
 static nw_listener_t listener;
-static BOOL ready;
-static void (^receiveTap)(NSString *, int64_t);
+static atomic_bool ready;
+static atomic_bool inbound;
+BOOL JTPeerConnected(void) { return sender ? ready : inbound; }
+static void (^receiveGesture)(NSString *, int64_t);
 
-static NSArray<NSString *> *taps(void) {
-    return @[@"One-Fix Left-Tap", @"One-Fix Right-Tap", @"Three-Finger Tap"];
+static NSArray<NSString *> *gestureIDs(void) {
+    // Append only. The first three IDs are shared with the initial builds.
+    static NSArray *ids;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        ids = @[@"One-Fix Left-Tap", @"One-Fix Right-Tap", @"Three-Finger Tap",
+                @"One-Fix Two-Slide-Down", @"One-Fix-Press Two-Slide-Down",
+                @"Two-Fix Index-Double-Tap", @"Two-Fix Middle-Double-Tap",
+                @"Two-Fix Ring-Double-Tap", @"Three-Finger Pinch-In",
+                @"Four-Finger Click", @"Pinky-To-Index", @"Index-To-Pinky",
+                @"Peer Move", @"Peer Resize", @"Peer End",
+                @"Peer Four Begin", @"Peer Four End"];
+    });
+    return ids;
 }
 
 BOOL JTIsSender(void) { return sender; }
@@ -30,7 +45,7 @@ JTFocus JTCurrentFocus(void) {
 }
 
 static BOOL matchesFocus(NSInteger tap, JTFocus focus, BOOL sending) {
-    if (tap < 0 || tap >= (NSInteger)taps().count) return NO;
+    if (tap < 0 || tap >= (NSInteger)gestureIDs().count) return NO;
     if (sending) return focus == JTFocusBothAway || (tap == 2 && focus == JTFocusPointerAway);
     return focus == JTFocusLocal || (tap == 2 && focus == JTFocusKeyboardAway);
 }
@@ -43,17 +58,40 @@ static BOOL fresh(uint64_t stamp, int64_t now) {
     return stamp >= (uint64_t)(now - 750) && stamp <= (uint64_t)(now + 750);
 }
 
-static BOOL allowed(NSString *gesture, NSDictionary *binding, JTFocus focus) {
-    NSInteger tap = [taps() indexOfObject:gesture];
-    if (!matchesFocus(tap, focus, NO) ||
-        ![binding[@"Enable"] boolValue] || ![binding[@"IsAction"] boolValue]) return NO;
-    NSString *action = binding[@"Command"];
-    if (tap == 2) return [action isEqualToString:@"Middle Click"];
-    return [action isEqualToString:@"Previous Tab"] || [action isEqualToString:@"Next Tab"];
+BOOL JTPeerFresh(int64_t timestamp) {
+    return JTPeerConnected() && fresh(timestamp, milliseconds());
 }
 
-BOOL JTCanReceiveTap(NSString *gesture, NSDictionary *binding, int64_t timestamp) {
-    return !sender && fresh(timestamp, milliseconds()) && allowed(gesture, binding, JTCurrentFocus());
+static BOOL allowed(NSString *gesture, NSDictionary *binding, JTFocus focus) {
+    NSInteger tap = [gestureIDs() indexOfObject:gesture];
+    if (!matchesFocus(tap, focus, NO) || ![binding[@"Enable"] boolValue]) return NO;
+    NSString *action = binding[@"Command"];
+    if (![binding[@"IsAction"] boolValue]) {
+        // Only these exact local shortcuts. Discard device-specific low flag bits.
+        if (!binding[@"KeyCode"] || !binding[@"ModifierFlags"]) return NO;
+        NSUInteger modifiers = [binding[@"ModifierFlags"] unsignedIntegerValue] & 0xffff0000;
+        NSUInteger code = [binding[@"KeyCode"] unsignedIntegerValue];
+        if ([gesture isEqual:@"Four-Finger Click"]) return code == 21 && modifiers == 0x160000;
+        return [gesture isEqual:@"Two-Fix Middle-Double-Tap"] && code == 17 && modifiers == 0x100000;
+    }
+    if (tap == 0 || tap == 1) return [action isEqual:@"Previous Tab"] || [action isEqual:@"Next Tab"];
+    static NSDictionary *commands;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        commands = @{@"Three-Finger Tap": @"Middle Click",
+                     @"One-Fix Two-Slide-Down": @"Close / Close Tab",
+                     @"One-Fix-Press Two-Slide-Down": @"Quit",
+                     @"Two-Fix Index-Double-Tap": @"Refresh",
+                     @"Two-Fix Ring-Double-Tap": @"Launch Finder",
+                     @"Three-Finger Pinch-In": @"Full Screen",
+                     @"Pinky-To-Index": @"Zoom", @"Index-To-Pinky": @"Minimize",
+                     @"Peer Move": @"Move / Resize", @"Peer Resize": @"Move / Resize"};
+    });
+    return [commands[gesture] isEqual:action];
+}
+
+BOOL JTCanReceiveGesture(NSString *gesture, NSDictionary *binding, int64_t timestamp) {
+    return !sender && JTPeerFresh(timestamp) && allowed(gesture, binding, JTCurrentFocus());
 }
 
 static dispatch_data_t bytes(const void *p, size_t n) {
@@ -97,19 +135,19 @@ static NSString *decode(dispatch_data_t data, int64_t now, int64_t *timestamp) {
     uint64_t stamp;
     memcpy(&stamp, (const uint8_t *)p + 1, sizeof stamp);
     stamp = CFSwapInt64BigToHost(stamp);
-    if (tap >= taps().count || !fresh(stamp, now)) return nil;
+    if (tap >= gestureIDs().count || !fresh(stamp, now)) return nil;
     if (timestamp) *timestamp = (int64_t)stamp;
-    return taps()[tap];
+    return gestureIDs()[tap];
 }
 
-static void readTap(nw_connection_t connection) {
+static void readGesture(nw_connection_t connection) {
     nw_connection_receive(connection, frameSize, frameSize,
         ^(dispatch_data_t data, nw_content_context_t context, bool complete, nw_error_t error) {
             int64_t timestamp;
             NSString *gesture = decode(data, milliseconds(), &timestamp);
-            if (gesture && !error) receiveTap(gesture, timestamp);
+            if (gesture && !error) receiveGesture(gesture, timestamp);
             if (complete || error || !data) nw_connection_cancel(connection);
-            else readTap(connection);
+            else readGesture(connection);
         });
 }
 
@@ -129,23 +167,36 @@ static void listenForPeer(nw_parameters_t params, const char *name) {
             return;
         }
         ++active;
-        __weak nw_connection_t weakConnection = connection;
+        __block nw_connection_t current = connection;
         __block BOOL established = NO;
         nw_connection_set_state_changed_handler(connection, ^(nw_connection_state_t state, nw_error_t error) {
-            if (state == nw_connection_state_ready) established = YES;
+            if (state == nw_connection_state_ready) {
+                // Only one authenticated sender owns a receiver at a time.
+                if (inbound) {
+                    if (current) nw_connection_cancel(current);
+                    return;
+                }
+                established = YES;
+                inbound = true;
+                readGesture(current);
+            }
             if (state == nw_connection_state_failed) {
-                nw_connection_t current = weakConnection;
                 if (current) nw_connection_cancel(current);
             }
-            if (state == nw_connection_state_cancelled) --active;
+            if (state == nw_connection_state_cancelled) {
+                if (established) {
+                    inbound = false;
+                    receiveGesture(@"Peer End", milliseconds());
+                }
+                current = nil;
+                --active;
+            }
         });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-            nw_connection_t current = weakConnection;
             if (current && !established) nw_connection_cancel(current);
         });
         nw_connection_set_queue(connection, dispatch_get_main_queue());
         nw_connection_start(connection);
-        readTap(connection);
     });
     nw_listener_start(listener);
 }
@@ -173,9 +224,9 @@ static void connectToPeer(nw_parameters_t params, nw_endpoint_t endpoint) {
     });
 }
 
-void JTSendTap(NSString *gesture) {
-    NSInteger tap = [taps() indexOfObject:gesture];
-    if (!sender || !matchesFocus(tap, JTCurrentFocus(), YES)) return;
+void JTSendGesture(NSString *gesture) {
+    NSInteger tap = [gestureIDs() indexOfObject:gesture];
+    if (!sender || !ready || !matchesFocus(tap, JTCurrentFocus(), YES)) return;
     int64_t time = milliseconds();
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!ready || !matchesFocus(tap, JTCurrentFocus(), YES) || milliseconds() - time > 250) return;
@@ -202,7 +253,7 @@ BOOL JTStartPeer(NSString *role, NSString *path, void (^handler)(NSString *, int
     if (sender) {
         connectToPeer(parameters(pair), nw_endpoint_create_bonjour_service(name.UTF8String, service, "local."));
     } else {
-        receiveTap = [handler copy];
+        receiveGesture = [handler copy];
         listenForPeer(parameters(pair), name.UTF8String);
     }
     return YES;

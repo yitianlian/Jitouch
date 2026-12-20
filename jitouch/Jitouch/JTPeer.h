@@ -11,6 +11,8 @@ typedef NS_ENUM(NSInteger, JTFocus) {
 
 BOOL JTStartPeer(NSString *role, NSString *path, void (^receiveGesture)(NSString *gesture, int64_t timestamp));
 BOOL JTIsSender(void);
+BOOL JTPeerConnected(void);
+BOOL JTPeerFresh(int64_t timestamp);
 JTFocus JTCurrentFocus(void);
-void JTSendTap(NSString *gesture);
-BOOL JTCanReceiveTap(NSString *gesture, NSDictionary *binding, int64_t timestamp);
+void JTSendGesture(NSString *gesture);
+BOOL JTCanReceiveGesture(NSString *gesture, NSDictionary *binding, int64_t timestamp);
