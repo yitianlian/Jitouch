@@ -9,6 +9,7 @@
 
 @interface Gesture : NSObject
 
++ (BOOL)canCreateEventTap;
 - (id)init;
 
 - (void)reload;

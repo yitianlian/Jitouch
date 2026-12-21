@@ -181,6 +181,25 @@ void languageChanged(CFNotificationCenterRef center, void *observer, CFStringRef
 */
 
 - (void)applicationDidFinishLaunching:(NSNotification *)aNotification {
+    if (peerBuild() && [NSProcessInfo.processInfo.arguments containsObject:@"--check-accessibility"]) {
+        // No preference loading, peer connection or gesture processing in this mode.
+        if (![Gesture canCreateEventTap]) {
+            NSLog(@"Jitouch preflight: waiting for Accessibility");
+            [self checkAXAPI];
+            __block unsigned tries = 0;
+            [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *timer) {
+                BOOL ready = [Gesture canCreateEventTap];
+                if (!ready && ++tries < 300) return;
+                [timer invalidate];
+                NSLog(@"Jitouch preflight: %@", ready ? @"ready" : @"timed out");
+                [NSApp terminate:nil];
+            }];
+        } else {
+            NSLog(@"Jitouch preflight: ready");
+            [NSApp terminate:nil];
+        }
+        return;
+    }
     if (peerBuild() && [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.jitouch.Jitouch"].count) {
         NSAlert *alert = [[[NSAlert alloc] init] autorelease];
         alert.messageText = @"Jitouch is already running";

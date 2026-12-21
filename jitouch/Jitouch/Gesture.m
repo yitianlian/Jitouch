@@ -3276,7 +3276,8 @@ static CGEventRef CGEventCallback(CGEventTapProxy proxy, CGEventType type, CGEve
     } else if (type == kCGEventTapDisabledByUserInput) {
         CGEventTapEnable(eventTap, true);
     } else if (type == kCGEventTapDisabledByTimeout) {
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+        // The retry timer needs the main run loop, even after a timeout.
+        dispatch_async(dispatch_get_main_queue(), ^{
             if (recreatingEventTap) return;
             recreatingEventTap = TRUE;
             NSLog(@"Received kCGEventTapDisabledByTimeout; attempting to recreate CGEventTap. Allow Jitouch in System Preferences -> Privacy -> Accessibility.");
@@ -3368,9 +3369,8 @@ static CGEventRef CGEventCallback(CGEventTapProxy proxy, CGEventType type, CGEve
     return event;
 }
 
-- (CFMachPortRef)createEventTap {
+static CFMachPortRef newGestureTap(void) {
     CGEventMask eventMask;
-    CFRunLoopSourceRef runLoopSource;
 
     eventMask = CGEventMaskBit(kCGEventScrollWheel) |
     CGEventMaskBit(kCGEventMouseMoved) |
@@ -3385,15 +3385,29 @@ static CGEventRef CGEventCallback(CGEventTapProxy proxy, CGEventType type, CGEve
     CGEventMaskBit(kCGEventOtherMouseDragged);
     //CGEventMaskBit(kCGEventKeyUp) |
     //CGEventMaskBit(kCGEventKeyDown);
-    CFMachPortRef eventTap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, 0, eventMask, CGEventCallback, NULL);
+    return CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, 0, eventMask, CGEventCallback, NULL);
+}
 
-    if (eventTap != nil) {
-        CGEventTapEnable(eventTap, true);
-        runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, eventTap, 0);
-        CFRunLoopAddSource(CFRunLoopGetMain(), runLoopSource, kCFRunLoopCommonModes);
++ (BOOL)canCreateEventTap {
+    // Do not schedule this tap on a run loop. The existing app keeps all input.
+    if (!AXIsProcessTrusted() || !CGPreflightPostEventAccess()) return NO;
+    CFMachPortRef probe = newGestureTap();
+    if (!probe) return NO;
+    BOOL enabled = CGEventTapIsEnabled(probe);
+    CFMachPortInvalidate(probe);
+    CFRelease(probe);
+    return enabled;
+}
+
+- (CFMachPortRef)createEventTap {
+    CFMachPortRef tap = newGestureTap();
+    if (tap) {
+        CGEventTapEnable(tap, true);
+        CFRunLoopSourceRef source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0);
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
+        CFRelease(source);
     }
-
-    return eventTap;
+    return tap;
 }
 
 int eventTapTries = 0;
@@ -3404,11 +3418,9 @@ int eventTapTries = 0;
     if (newEventTap == nil) {
         if (logLevel >= LOG_LEVEL_DEBUG) NSLog(@"Could not create CGEventTap (try %d)", eventTapTries);
         eventTapTries++;
-        if (eventTapTries < 360) {
-            [NSTimer scheduledTimerWithTimeInterval:1.0 target:me selector:@selector(createEventTapTimer:) userInfo:nil repeats:NO];
-        } else {
-            NSLog(@"Could not create CGEventTap after 5 minutes. Perhaps try removing Jitouch permissions and relaunching Jitouch.");
-        }
+        // Accessibility may be granted much later, including after sleep.
+        NSTimeInterval delay = eventTapTries < 60 ? 1.0 : 10.0;
+        [NSTimer scheduledTimerWithTimeInterval:delay target:me selector:@selector(createEventTapTimer:) userInfo:nil repeats:NO];
     } else {
         NSLog(@"CGEventTap created");
         eventTap = newEventTap;

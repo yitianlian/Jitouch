@@ -21,6 +21,8 @@ for role in send receive; do
     if [[ "$role" == receive ]]; then folder=Receiver; fi
     app="$out/$folder/Jitouch $folder.app"
     ditto build/Release/Jitouch.app "$app"
+    # Separate approval entries even if both roles have been tested on one Mac.
+    plutil -replace CFBundleIdentifier -string "local.jitouch.$folder" "$app/Contents/Info.plist"
     plutil -insert JTPeerRole -string "$role" "$app/Contents/Info.plist"
     plutil -replace CFBundleName -string "Jitouch $folder" "$app/Contents/Info.plist"
     codesign --force --sign - --options runtime "$app"
